@@ -326,37 +326,297 @@ void omp_sobel(const Image& in, Image& out) {
 
 // ---------------- Hafiz's Module: Tumor Segmentation ----------------
 
-double seq_tumor_segment(const Image& in, Image& out_mask) {
-    out_mask.allocate(in.width, in.height);
-    long tumor_px = 0;
-    long tissue_px = 0;
+namespace {
 
-    for (size_t i = 0; i < in.num_pixels(); ++i) {
-        if (in.data[i] > 40) tissue_px++;
-        if (in.data[i] > 200) {
+constexpr size_t HAFIZ_OMP_PIXEL_THRESHOLD = 16384; // Skip thread overhead below 128x128 pixels
+constexpr int KMEANS_K = 3;
+constexpr int KMEANS_MAX_ITERS = 25;
+constexpr double KMEANS_CONV_EPS = 1e-3;
+constexpr double SUB_OTSU_MIN_ETA = 0.70;  // Minimum separability to split bright bone/skull from tumor
+constexpr double SUB_OTSU_MIN_GAP = 20.0;  // Minimum intensity gap between bright sub-clusters
+
+// Compute Otsu's optimal threshold maximizing between-class variance within [lo, hi].
+// Optionally outputs normalized separability eta = sigma_B^2 / sigma_T^2 in [0, 1].
+int compute_otsu_range(const uint64_t hist[256], int lo, int hi, double* out_eta = nullptr) {
+    uint64_t total = 0;
+    double sum_all = 0.0;
+    double sum_sq = 0.0;
+    for (int i = lo; i <= hi; ++i) {
+        total += hist[i];
+        sum_all += static_cast<double>(i) * static_cast<double>(hist[i]);
+        sum_sq += static_cast<double>(i) * static_cast<double>(i) * static_cast<double>(hist[i]);
+    }
+
+    if (total == 0) {
+        if (out_eta) *out_eta = 0.0;
+        return lo;
+    }
+
+    const double mean_all = sum_all / static_cast<double>(total);
+    const double total_var = (sum_sq / static_cast<double>(total)) - mean_all * mean_all;
+
+    double sum_b = 0.0;
+    uint64_t w_b = 0;
+    double max_between = -1.0;
+    int best_t = lo;
+
+    for (int t = lo; t < hi; ++t) {
+        w_b += hist[t];
+        if (w_b == 0) continue;
+        const uint64_t w_f = total - w_b;
+        if (w_f == 0) break;
+
+        sum_b += static_cast<double>(t) * static_cast<double>(hist[t]);
+        const double m_b = sum_b / static_cast<double>(w_b);
+        const double m_f = (sum_all - sum_b) / static_cast<double>(w_f);
+        const double diff = m_b - m_f;
+        const double between = (static_cast<double>(w_b) / static_cast<double>(total)) *
+                               (static_cast<double>(w_f) / static_cast<double>(total)) * diff * diff;
+        if (between > max_between) {
+            max_between = between;
+            best_t = t;
+        }
+    }
+
+    if (out_eta) {
+        *out_eta = (total_var > 1e-9 && max_between > 0.0) ? (max_between / total_var) : 0.0;
+    }
+    return best_t;
+}
+
+// Derive background/tissue Otsu cutoff and deterministic initial K-Means centroids.
+void init_otsu_kmeans(const uint64_t hist[256],
+                      int& out_t_bg,
+                      double cent[KMEANS_K],
+                      bool& out_has_fg) {
+    double eta_bg = 0.0;
+    out_t_bg = compute_otsu_range(hist, 0, 255, &eta_bg);
+    const int t_fg = compute_otsu_range(hist, out_t_bg + 1, 255);
+
+    int fg_min = 255;
+    int fg_max = 0;
+    uint64_t tissue_px = 0;
+    double s0 = 0.0, c0 = 0.0, s1 = 0.0, c1 = 0.0;
+
+    for (int b = out_t_bg + 1; b < 256; ++b) {
+        if (hist[b] > 0) {
+            tissue_px += hist[b];
+            if (b < fg_min) fg_min = b;
+            if (b > fg_max) fg_max = b;
+            if (b <= t_fg) {
+                s0 += static_cast<double>(b) * static_cast<double>(hist[b]);
+                c0 += static_cast<double>(hist[b]);
+            } else {
+                s1 += static_cast<double>(b) * static_cast<double>(hist[b]);
+                c1 += static_cast<double>(hist[b]);
+            }
+        }
+    }
+
+    out_has_fg = (tissue_px > 0 && fg_min < fg_max && eta_bg > 1e-6);
+    if (!out_has_fg) return;
+
+    cent[0] = (c0 > 0.0) ? (s0 / c0) : static_cast<double>(fg_min);
+    cent[1] = (c1 > 0.0) ? (s1 / c1) : static_cast<double>(t_fg);
+    cent[2] = static_cast<double>(fg_max);
+}
+
+// Compute final tumor intensity threshold from converged K-Means centroids.
+// If the brightest cluster still contains two well-separated modes (e.g., skull vs. tumor),
+// refine the cutoff using Otsu thresholding inside that cluster.
+int finalize_tumor_threshold(const uint64_t hist[256], const double cent[KMEANS_K]) {
+    const int t_tumor = static_cast<int>(std::floor(0.5 * (cent[1] + cent[2])));
+    if (t_tumor >= 254) return t_tumor;
+
+    double eta_sub = 0.0;
+    const int t_sub = compute_otsu_range(hist, t_tumor + 1, 255, &eta_sub);
+
+    uint64_t sc0 = 0, sc1 = 0;
+    double ss0 = 0.0, ss1 = 0.0;
+    for (int b = t_tumor + 1; b <= t_sub; ++b) {
+        sc0 += hist[b];
+        ss0 += static_cast<double>(b) * static_cast<double>(hist[b]);
+    }
+    for (int b = t_sub + 1; b <= 255; ++b) {
+        sc1 += hist[b];
+        ss1 += static_cast<double>(b) * static_cast<double>(hist[b]);
+    }
+
+    const double sub_gap = (sc0 > 0 && sc1 > 0) ? (ss1 / sc1 - ss0 / sc0) : 0.0;
+    return (eta_sub >= SUB_OTSU_MIN_ETA && sub_gap >= SUB_OTSU_MIN_GAP) ? t_sub : t_tumor;
+}
+
+// Assign one foreground pixel to its nearest centroid and accumulate integer cluster stats.
+inline void assign_kmeans_pixel(uint8_t p,
+                                const double cent[KMEANS_K],
+                                uint64_t& sum0, uint64_t& sum1, uint64_t& sum2,
+                                uint64_t& cnt0, uint64_t& cnt1, uint64_t& cnt2) {
+    const double pf = static_cast<double>(p);
+    const double d0 = std::abs(pf - cent[0]);
+    const double d1 = std::abs(pf - cent[1]);
+    const double d2 = std::abs(pf - cent[2]);
+
+    if (d0 <= d1 && d0 <= d2) {
+        sum0 += p;
+        cnt0++;
+    } else if (d1 <= d2) {
+        sum1 += p;
+        cnt1++;
+    } else {
+        sum2 += p;
+        cnt2++;
+    }
+}
+
+// Update K-Means centroids from cluster sums/counts; returns true when max shift < epsilon.
+inline bool update_kmeans_centroids(double cent[KMEANS_K],
+                                    uint64_t sum0, uint64_t sum1, uint64_t sum2,
+                                    uint64_t cnt0, uint64_t cnt1, uint64_t cnt2) {
+    const double nc0 = cnt0 > 0 ? static_cast<double>(sum0) / static_cast<double>(cnt0) : cent[0];
+    const double nc1 = cnt1 > 0 ? static_cast<double>(sum1) / static_cast<double>(cnt1) : cent[1];
+    const double nc2 = cnt2 > 0 ? static_cast<double>(sum2) / static_cast<double>(cnt2) : cent[2];
+
+    const double shift = std::max({std::abs(nc0 - cent[0]),
+                                   std::abs(nc1 - cent[1]),
+                                   std::abs(nc2 - cent[2])});
+    cent[0] = nc0;
+    cent[1] = nc1;
+    cent[2] = nc2;
+    return shift < KMEANS_CONV_EPS;
+}
+
+} // namespace
+
+double seq_tumor_segment(const Image& in, Image& out_mask) {
+    if (in.empty()) {
+        out_mask.release();
+        return 0.0;
+    }
+
+    out_mask.allocate(in.width, in.height);
+    const size_t n = in.num_pixels();
+
+    uint64_t hist[256] = {0};
+    for (size_t i = 0; i < n; ++i) {
+        hist[in.data[i]]++;
+    }
+
+    int t_bg = 0;
+    double cent[KMEANS_K] = {0.0, 0.0, 0.0};
+    bool has_fg = false;
+    init_otsu_kmeans(hist, t_bg, cent, has_fg);
+    if (!has_fg) {
+        return 0.0;
+    }
+
+    for (int iter = 0; iter < KMEANS_MAX_ITERS; ++iter) {
+        uint64_t sum0 = 0, sum1 = 0, sum2 = 0;
+        uint64_t cnt0 = 0, cnt1 = 0, cnt2 = 0;
+
+        for (size_t i = 0; i < n; ++i) {
+            const uint8_t p = in.data[i];
+            if (p <= t_bg) continue;
+            assign_kmeans_pixel(p, cent, sum0, sum1, sum2, cnt0, cnt1, cnt2);
+        }
+
+        if (update_kmeans_centroids(cent, sum0, sum1, sum2, cnt0, cnt1, cnt2)) break;
+    }
+
+    const int final_t = finalize_tumor_threshold(hist, cent);
+    uint64_t tumor_px = 0;
+    uint64_t tissue_px = 0;
+
+    for (size_t i = 0; i < n; ++i) {
+        const uint8_t p = in.data[i];
+        if (p > t_bg) tissue_px++;
+        if (p > final_t) {
             out_mask.data[i] = 255;
             tumor_px++;
         }
     }
 
-    return tissue_px > 0 ? (100.0 * tumor_px / tissue_px) : 0.0;
+    return tissue_px > 0 ? (100.0 * static_cast<double>(tumor_px) / static_cast<double>(tissue_px)) : 0.0;
 }
 
 double omp_tumor_segment(const Image& in, Image& out_mask) {
+    if (in.empty()) {
+        out_mask.release();
+        return 0.0;
+    }
+
     out_mask.allocate(in.width, in.height);
-    long tumor_px = 0;
-    long tissue_px = 0;
     const size_t n = in.num_pixels();
 
-    #pragma omp parallel for reduction(+:tumor_px, tissue_px) schedule(static)
-    for (size_t i = 0; i < n; ++i) {
-        uint8_t p = in.data[i];
-        if (p > 40) tissue_px++;
-        if (p > 200) {
-            out_mask.data[i] = 255;
-            tumor_px++;
+    uint64_t hist[256] = {0};
+    int t_bg = 0;
+    double cent[KMEANS_K] = {0.0, 0.0, 0.0};
+    bool has_fg = false;
+    bool converged = false;
+    int final_t = 255;
+
+    uint64_t sum0 = 0, sum1 = 0, sum2 = 0;
+    uint64_t cnt0 = 0, cnt1 = 0, cnt2 = 0;
+    uint64_t tumor_px = 0;
+    uint64_t tissue_px = 0;
+
+    // Single parallel team reuses thread-private histograms and OpenMP reductions across K-Means iterations.
+    #pragma omp parallel if(n >= HAFIZ_OMP_PIXEL_THRESHOLD)
+    {
+        uint64_t local_hist[256] = {0};
+
+        #pragma omp for schedule(static) nowait
+        for (size_t i = 0; i < n; ++i) {
+            local_hist[in.data[i]]++;
+        }
+
+        #pragma omp critical
+        {
+            for (int b = 0; b < 256; ++b) {
+                hist[b] += local_hist[b];
+            }
+        }
+
+        #pragma omp barrier
+
+        #pragma omp single
+        {
+            init_otsu_kmeans(hist, t_bg, cent, has_fg);
+        }
+
+        if (has_fg) {
+            for (int iter = 0; iter < KMEANS_MAX_ITERS; ++iter) {
+                #pragma omp for reduction(+:sum0, sum1, sum2, cnt0, cnt1, cnt2) schedule(static)
+                for (size_t i = 0; i < n; ++i) {
+                    const uint8_t p = in.data[i];
+                    if (p <= t_bg) continue;
+                    assign_kmeans_pixel(p, cent, sum0, sum1, sum2, cnt0, cnt1, cnt2);
+                }
+
+                #pragma omp single
+                {
+                    converged = update_kmeans_centroids(cent, sum0, sum1, sum2, cnt0, cnt1, cnt2);
+                    sum0 = sum1 = sum2 = 0;
+                    cnt0 = cnt1 = cnt2 = 0;
+
+                    if (converged || iter == KMEANS_MAX_ITERS - 1) {
+                        final_t = finalize_tumor_threshold(hist, cent);
+                    }
+                }
+
+                if (converged) break;
+            }
+
+            #pragma omp for reduction(+:tumor_px, tissue_px) schedule(static)
+            for (size_t i = 0; i < n; ++i) {
+                const uint8_t p = in.data[i];
+                if (p > t_bg) tissue_px++;
+                if (p > final_t) {
+                    out_mask.data[i] = 255;
+                    tumor_px++;
+                }
+            }
         }
     }
 
-    return tissue_px > 0 ? (100.0 * tumor_px / tissue_px) : 0.0;
+    return tissue_px > 0 ? (100.0 * static_cast<double>(tumor_px) / static_cast<double>(tissue_px)) : 0.0;
 }
