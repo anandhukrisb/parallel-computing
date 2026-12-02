@@ -1,34 +1,138 @@
 #include "pipeline.h"
+
 #include <algorithm>
+#include <array>
 #include <omp.h>
 
-// Temporary placeholder implementations so the project compiles and runs on Day 1.
-// Vismaya, Sam, and Hafiz will replace their respective functions on Days 2-3.
+// ---------------- Vismaya's Module: Parallel Image Denoising ----------------
 
-// --- Vismaya's Placeholders ---
+// 3x3 Gaussian kernel:
+// 1 2 1
+// 2 4 2   divided by 16
+// 1 2 1
+//
+// Border pixels are handled by clamping coordinates to the nearest valid pixel.
+
 void seq_gaussian_3x3(const Image& in, Image& out) {
-    out = in; // TODO (Vismaya): 1-core 3x3 Gaussian filter
+    if (in.empty()) {
+        out.release();
+        return;
+    }
+
+    out.allocate(in.width, in.height);
+
+    const int kernel[3][3] = {
+        {1, 2, 1},
+        {2, 4, 2},
+        {1, 2, 1}
+    };
+
+    for (int y = 0; y < in.height; ++y) {
+        for (int x = 0; x < in.width; ++x) {
+            int sum = 0;
+
+            for (int ky = -1; ky <= 1; ++ky) {
+                for (int kx = -1; kx <= 1; ++kx) {
+                    sum += kernel[ky + 1][kx + 1] *
+                           in.at_clamped(y + ky, x + kx);
+                }
+            }
+
+            out.at(y, x) = static_cast<uint8_t>((sum + 8) / 16);
+        }
+    }
 }
 
 void omp_gaussian_3x3(const Image& in, Image& out) {
+    if (in.empty()) {
+        out.release();
+        return;
+    }
+
     out.allocate(in.width, in.height);
+
+    const int kernel[3][3] = {
+        {1, 2, 1},
+        {2, 4, 2},
+        {1, 2, 1}
+    };
+
     #pragma omp parallel for collapse(2) schedule(static)
     for (int y = 0; y < in.height; ++y) {
         for (int x = 0; x < in.width; ++x) {
-            out.at(y, x) = in.at(y, x); // TODO (Vismaya): OpenMP 3x3 Gaussian
+            int sum = 0;
+
+            for (int ky = -1; ky <= 1; ++ky) {
+                for (int kx = -1; kx <= 1; ++kx) {
+                    sum += kernel[ky + 1][kx + 1] *
+                           in.at_clamped(y + ky, x + kx);
+                }
+            }
+
+            out.at(y, x) = static_cast<uint8_t>((sum + 8) / 16);
         }
     }
 }
 
 void seq_median_3x3(const Image& in, Image& out) {
-    out = in; // TODO (Vismaya): 1-core 3x3 Median filter
+    if (in.empty()) {
+        out.release();
+        return;
+    }
+
+    out.allocate(in.width, in.height);
+
+    for (int y = 0; y < in.height; ++y) {
+        for (int x = 0; x < in.width; ++x) {
+            std::array<uint8_t, 9> pixels;
+            int index = 0;
+
+            for (int ky = -1; ky <= 1; ++ky) {
+                for (int kx = -1; kx <= 1; ++kx) {
+                    pixels[index++] = in.at_clamped(y + ky, x + kx);
+                }
+            }
+
+            std::nth_element(pixels.begin(),
+                             pixels.begin() + 4,
+                             pixels.end());
+
+            out.at(y, x) = pixels[4];
+        }
+    }
 }
 
 void omp_median_3x3(const Image& in, Image& out) {
-    omp_gaussian_3x3(in, out); // TODO (Vismaya): OpenMP 3x3 Median
+    if (in.empty()) {
+        out.release();
+        return;
+    }
+
+    out.allocate(in.width, in.height);
+
+    #pragma omp parallel for collapse(2) schedule(static)
+    for (int y = 0; y < in.height; ++y) {
+        for (int x = 0; x < in.width; ++x) {
+            std::array<uint8_t, 9> pixels;
+            int index = 0;
+
+            for (int ky = -1; ky <= 1; ++ky) {
+                for (int kx = -1; kx <= 1; ++kx) {
+                    pixels[index++] = in.at_clamped(y + ky, x + kx);
+                }
+            }
+
+            std::nth_element(pixels.begin(),
+                             pixels.begin() + 4,
+                             pixels.end());
+
+            out.at(y, x) = pixels[4];
+        }
+    }
 }
 
-// --- Sam's Placeholders ---
+// ---------------- Sam's Module: Contrast Enhancement & Edge Detection ----------------
+
 void seq_hist_eq(const Image& in, Image& out) {
     out = in; // TODO (Sam): 1-core Histogram Equalization
 }
@@ -45,12 +149,13 @@ void omp_sobel(const Image& in, Image& out) {
     omp_gaussian_3x3(in, out); // TODO (Sam): OpenMP Sobel edge detection
 }
 
-// --- Hafiz's Placeholders ---
+// ---------------- Hafiz's Module: Tumor Segmentation ----------------
+
 double seq_tumor_segment(const Image& in, Image& out_mask) {
     out_mask.allocate(in.width, in.height);
-    // Simple placeholder threshold > 200 to demonstrate end-to-end flow
     long tumor_px = 0;
     long tissue_px = 0;
+
     for (size_t i = 0; i < in.num_pixels(); ++i) {
         if (in.data[i] > 40) tissue_px++;
         if (in.data[i] > 200) {
@@ -58,6 +163,7 @@ double seq_tumor_segment(const Image& in, Image& out_mask) {
             tumor_px++;
         }
     }
+
     return tissue_px > 0 ? (100.0 * tumor_px / tissue_px) : 0.0;
 }
 
@@ -76,5 +182,6 @@ double omp_tumor_segment(const Image& in, Image& out_mask) {
             tumor_px++;
         }
     }
+
     return tissue_px > 0 ? (100.0 * tumor_px / tissue_px) : 0.0;
 }
