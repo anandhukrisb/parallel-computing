@@ -1,0 +1,20 @@
+# Compiled binaries & build artifacts
+medpipe
+*.exe
+*.o
+*.out
+build/
+
+# Generated medical test images & dataset slices
+data/*.pgm
+data/*.png
+data/*.jpg
+data/*.bin
+
+# Benchmark outputs
+*.csv
+
+# OS / Editor clutter
+.DS_Store
+Thumbs.db
+.vscode/
