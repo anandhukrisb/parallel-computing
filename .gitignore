@@ -4,12 +4,14 @@ medpipe
 *.o
 *.out
 build/
-
+medpipe
+batch_runner
 # Generated medical test images & dataset slices
 data/*.pgm
 data/*.png
 data/*.jpg
 data/*.bin
+/data/mri_batch/
 
 # Benchmark outputs
 *.csv
@@ -18,3 +20,4 @@ data/*.bin
 .DS_Store
 Thumbs.db
 .vscode/
+!data/batch_results.csv
