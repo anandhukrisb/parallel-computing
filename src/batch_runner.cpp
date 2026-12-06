@@ -46,33 +46,44 @@ bool verify_image(const Image& input) {
 
 
 int main() {
-    vector<string> paths;
-    string folder = "data/mri_batch";
+    const string folder = "data/mri_batch";
 
-    // 1. Find all PGM images
+    cout << "=== Parallel MRI Batch Benchmark Runner ===" << endl;
+    cout << "[1/4] Scanning folder: " << folder << "..." << endl;
+
+    if (!fs::exists(folder) || !fs::is_directory(folder)) {
+        cerr << "Error: Folder '" << folder << "' does not exist.\n"
+             << "Put .pgm MRI slices inside '" << folder << "' and re-run ./batch_runner." << endl;
+        return 1;
+    }
+
+    vector<string> paths;
     for (const auto& entry : fs::recursive_directory_iterator(folder)) {
-        if (entry.is_regular_file() &&
-            entry.path().extension() == ".pgm") {
+        if (entry.is_regular_file() && entry.path().extension() == ".pgm") {
             paths.push_back(entry.path().string());
         }
     }
 
     sort(paths.begin(), paths.end());
-
-    cout << "Total MRI images: " << paths.size() << endl;
+    cout << "Found " << paths.size() << " PGM image(s)." << endl;
 
     if (paths.empty()) {
-        cout << "No PGM images found!" << endl;
+        cerr << "Error: No .pgm images found in '" << folder << "'!" << endl;
         return 1;
     }
 
     // 2. Load images before benchmarking
+    cout << "[2/4] Loading images into memory..." << endl;
     vector<Image> images(paths.size());
+    const size_t load_step = max<size_t>(1, paths.size() / 5);
 
     for (size_t i = 0; i < paths.size(); i++) {
         if (!load_pgm(paths[i], images[i])) {
-            cout << "Failed to load: " << paths[i] << endl;
+            cerr << "Failed to load: " << paths[i] << endl;
             return 1;
+        }
+        if ((i + 1) % load_step == 0 || i + 1 == paths.size()) {
+            cout << "  Loaded " << (i + 1) << " / " << paths.size() << " images" << endl;
         }
     }
 
@@ -90,26 +101,29 @@ int main() {
     string names[] = {"static", "dynamic", "guided"};
 
     ofstream csv("data/batch_results.csv");
+    if (!csv) {
+        cerr << "Error: Could not open data/batch_results.csv for writing." << endl;
+        return 1;
+    }
     csv << "Schedule,Threads,Time_ms,Speedup,Efficiency\n";
 
-    
-
     // 3. Test each scheduling method
-for (int s = 0; s < 3; s++) {
+    cout << "\n[3/4] Running schedule benchmarks (3 schedules x 5 thread counts x 3 repeats)..." << endl;
+    for (int s = 0; s < 3; s++) {
+        double baseline = 0.0;
+        cout << "\n--- Schedule: " << names[s] << " ---" << endl;
 
-    double baseline = 0;
-
-    for (int t = 0; t < 5; t++) {
-
+        for (int t = 0; t < 5; t++) {
             int threads = thread_counts[t];
 
             omp_set_num_threads(threads);
             omp_set_schedule(schedules[s], 1);
 
-            double total_time = 0;
+            double total_time = 0.0;
 
-            // Run three times and calculate average
             for (int repeat = 0; repeat < 3; repeat++) {
+                cout << "  Running " << names[s] << " | Threads: " << threads
+                     << " | Pass " << (repeat + 1) << "/3..." << flush;
 
                 double start = omp_get_wtime();
 
@@ -118,45 +132,56 @@ for (int s = 0; s < 3; s++) {
                     process_image(images[i]);
                 }
 
-                total_time += (omp_get_wtime() - start) * 1000;
-            }            double avg_time = total_time / 3.0;
+                double pass_ms = (omp_get_wtime() - start) * 1000.0;
+                total_time += pass_ms;
+                cout << " (" << pass_ms << " ms)" << endl;
+            }
 
+            double avg_time = total_time / 3.0;
             if (threads == 1) {
-    baseline = avg_time;
-}
+                baseline = avg_time;
+            }
 
             double speedup = baseline / avg_time;
             double efficiency = speedup / threads;
 
-            cout << names[s]
+            cout << "  => Summary: " << names[s]
                  << " | Threads: " << threads
-                 << " | Time: " << avg_time << " ms"
-                 << " | Speedup: " << speedup
-                 << " | Efficiency: " << efficiency << endl;
+                 << " | Avg: " << avg_time << " ms"
+                 << " | Speedup: " << speedup << "x"
+                 << " | Efficiency: " << (efficiency * 100.0) << "%" << endl;
 
             csv << names[s] << ","
                 << threads << ","
                 << avg_time << ","
                 << speedup << ","
                 << efficiency << "\n";
+            csv.flush();
         }
     }
-// 4. Verify all images
-int passed = 0;
 
-for (size_t i = 0; i < images.size(); i++) {
-    if (verify_image(images[i])) {
-        passed++;
+    // 4. Verify all images
+    cout << "\n[4/4] Verifying 1-core vs OpenMP accuracy for all " << images.size() << " images..." << endl;
+    int passed = 0;
+    const size_t verify_step = max<size_t>(1, images.size() / 5);
+
+    for (size_t i = 0; i < images.size(); i++) {
+        if (verify_image(images[i])) {
+            passed++;
+        }
+        if ((i + 1) % verify_step == 0 || i + 1 == images.size()) {
+            cout << "  Verified " << (i + 1) << " / " << images.size()
+                 << " (passed: " << passed << ")" << endl;
+        }
     }
-}
 
-cout << "\n--- Accuracy Verification ---\n";
-cout << "Total Images : " << images.size() << endl;
-cout << "Passed       : " << passed << endl;
-cout << "Failed       : " << images.size() - passed << endl;
-cout << "Status       : "
-     << (passed == (int)images.size() ? "PASSED" : "FAILED")
-     << endl;
+    cout << "\n--- Accuracy Verification ---\n"
+         << "Total Images : " << images.size() << "\n"
+         << "Passed       : " << passed << "\n"
+         << "Failed       : " << images.size() - passed << "\n"
+         << "Status       : "
+         << (passed == (int)images.size() ? "PASSED" : "FAILED")
+         << endl;
     csv.close();
 
     cout << "\nBenchmark completed!" << endl;

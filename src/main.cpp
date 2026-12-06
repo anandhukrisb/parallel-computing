@@ -68,21 +68,29 @@ int main(int argc, char* argv[]) {
     // 2. Run OpenMP pipeline (Double-buffered: separate buf_a and buf_b)
     Image denoised, contrasted, edges, mask_omp;
 
+    std::cout << "[1/4] Denoising (Gaussian 3x3)..." << std::flush;
     sw.start();
     omp_gaussian_3x3(input, denoised);
     t_omp.denoise_ms = sw.elapsed_ms();
+    std::cout << " done (" << t_omp.denoise_ms << " ms)\n";
 
+    std::cout << "[2/4] Enhancing contrast (Histogram Equalization)..." << std::flush;
     sw.start();
     omp_hist_eq(denoised, contrasted);
     t_omp.contrast_ms = sw.elapsed_ms();
+    std::cout << " done (" << t_omp.contrast_ms << " ms)\n";
 
+    std::cout << "[3/4] Detecting edges (Sobel)..." << std::flush;
     sw.start();
     omp_sobel(contrasted, edges);
     t_omp.edge_ms = sw.elapsed_ms();
+    std::cout << " done (" << t_omp.edge_ms << " ms)\n";
 
+    std::cout << "[4/4] Segmenting tumor (Otsu + K-Means)..." << std::flush;
     sw.start();
     double tumor_pct_omp = omp_tumor_segment(contrasted, mask_omp);
     t_omp.segment_ms = sw.elapsed_ms();
+    std::cout << " done (" << t_omp.segment_ms << " ms)\n";
 
     // 3. Save output mask
     sw.start();
@@ -102,12 +110,14 @@ int main(int argc, char* argv[]) {
 
     // 4. Optional Accuracy Verification against 1-core Sequential Baseline
     if (run_verify) {
+        std::cout << "\n[Verify] Running 1-core sequential baseline..." << std::flush;
         Image seq_d, seq_c, seq_m;
         sw.start();
         seq_gaussian_3x3(input, seq_d);
         seq_hist_eq(seq_d, seq_c);
         double tumor_pct_seq = seq_tumor_segment(seq_c, seq_m);
         double seq_ms = sw.elapsed_ms();
+        std::cout << " done (" << seq_ms << " ms)\n";
 
         AccuracyReport acc = verify_accuracy(seq_m, mask_omp, 1);
         std::cout << "\n--- Accuracy Verification (1-core vs " << threads << "-thread OpenMP) ---\n"
